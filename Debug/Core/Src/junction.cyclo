@@ -1,0 +1,13 @@
+../Core/Src/junction.c:6:13:all_black	3
+../Core/Src/junction.c:14:16:count_black	3
+../Core/Src/junction.c:24:13:is_crossing_bar	6
+../Core/Src/junction.c:37:13:line_ahead	10
+../Core/Src/junction.c:52:19:enter	1
+../Core/Src/junction.c:59:19:enter_turn	1
+../Core/Src/junction.c:70:24:line_side	5
+../Core/Src/junction.c:86:16:count_up	2
+../Core/Src/junction.c:91:25:choose_turn	5
+../Core/Src/junction.c:102:19:crossing_step	18
+../Core/Src/junction.c:149:19:turn_step	21
+../Core/Src/junction.c:188:19:follow_step	12
+../Core/Src/junction.c:225:12:junction_step	7

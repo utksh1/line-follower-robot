@@ -53,6 +53,17 @@
 
 #define SENSOR_ACTIVE_LOW              0U
 
+#define MPU6050_ADDR                    (0x68U << 1)
+#define MPU6050_REG_SMPLRT_DIV         0x19U
+#define MPU6050_REG_CONFIG             0x1AU
+#define MPU6050_REG_GYRO_CONFIG        0x1BU
+#define MPU6050_REG_PWR_MGMT_1         0x6BU
+#define MPU6050_REG_WHO_AM_I           0x75U
+#define MPU6050_REG_GYRO_ZOUT_H        0x47U
+#define MPU6050_GYRO_SENSITIVITY       131.0f
+#define IMU_UPDATE_PERIOD_MS            10U
+#define IMU_BIAS_SAMPLES                200U
+
 /* 90-degree corner / T-junction: outside wheel forward, inside wheel reverse. */
 #define TURN_DUTY                     85.0f
 #define TURN_REVERSE_DUTY             80.0f
@@ -75,6 +86,7 @@
 
 UART_HandleTypeDef hlpuart1;
 UART_HandleTypeDef huart1;
+I2C_HandleTypeDef hi2c1;
 
 TIM_HandleTypeDef htim2;
 TIM_HandleTypeDef htim3;
@@ -89,6 +101,7 @@ static volatile uint32_t right_encoder_count = 0U;
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
+static void MX_I2C1_Init(void);
 static void MX_LPUART1_UART_Init(void);
 static void MX_USART1_UART_Init(void);
 static void MX_TIM2_Init(void);
@@ -96,6 +109,12 @@ static void MX_TIM3_Init(void);
 static void read_ir_sensors(uint8_t sensors[8]);
 static float sample_dt_seconds(uint32_t now, uint32_t *last_ms);
 static void set_motor_duty(float left, float right);
+static HAL_StatusTypeDef mpu6050_write(uint8_t reg, uint8_t value);
+static HAL_StatusTypeDef mpu6050_read(uint8_t reg, uint8_t *data, uint16_t length);
+static bool mpu6050_init(void);
+static bool mpu6050_calibrate(float *gyro_z_bias);
+static bool mpu6050_read_z(float *gyro_z_dps, float *angular_accel_z_dps2,
+                           float gyro_z_bias, uint32_t now_ms);
 static bool any_black(const uint8_t sensors[8]);
 static void set_wheel_direction(GPIO_TypeDef *forward_port, uint16_t forward_pin,
                                 GPIO_TypeDef *reverse_port, uint16_t reverse_pin,
@@ -105,7 +124,8 @@ static void telemetry_task(const uint8_t sensors[8], junction_state_t junction,
                            float position, float error, float left_feedback,
                            float right_feedback, float left_duty,
                            float right_duty, uint32_t left_count,
-                           uint32_t right_count);
+                           uint32_t right_count, bool imu_ready,
+                           float gyro_z_dps, float angular_accel_z_dps2);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -144,6 +164,7 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  MX_I2C1_Init();
   MX_LPUART1_UART_Init();
   MX_USART1_UART_Init();
   MX_TIM2_Init();
@@ -156,6 +177,15 @@ int main(void)
   debug_uart_printf("Line follower with encoder PID starting.\r\n");
   debug_uart_printf("S1=left, S8=right; black-active=%u\r\n",
                     SENSOR_ACTIVE_LOW ? 1U : 0U);
+
+  float gyro_z_bias = 0.0f;
+  bool imu_ready = mpu6050_init();
+  if (imu_ready && mpu6050_calibrate(&gyro_z_bias)) {
+    debug_uart_printf("MPU6050 ready; gyro Z bias=%.2f dps\r\n", gyro_z_bias);
+  } else {
+    imu_ready = false;
+    debug_uart_printf("MPU6050 not ready; Z telemetry disabled\r\n");
+  }
 
   /* USER CODE END 2 */
 
@@ -188,12 +218,25 @@ int main(void)
     /* Start stopped: motors stay off until a line is under the sensors. */
     static junction_t junction = {.state = JUNCTION_STOPPED};
     static uint32_t last_drive_ms = 0U;
+    static uint32_t last_imu_ms = 0U;
+    static float gyro_z_dps = 0.0f;
+    static float angular_accel_z_dps2 = 0.0f;
     uint8_t sensors[8] = {0U};
     uint32_t now = HAL_GetTick();
 
     if ((uint32_t)(now - last_control_ms) >= CONTROL_PERIOD_MS) {
       last_control_ms = now;
       read_ir_sensors(sensors);
+
+      if (imu_ready && ((uint32_t)(now - last_imu_ms) >= IMU_UPDATE_PERIOD_MS)) {
+        last_imu_ms = now;
+        if (!mpu6050_read_z(&gyro_z_dps, &angular_accel_z_dps2,
+                            gyro_z_bias, now)) {
+          imu_ready = false;
+          gyro_z_dps = 0.0f;
+          angular_accel_z_dps2 = 0.0f;
+        }
+      }
 
       bool line_valid = curve_line_position(sensors, &line_position);
 
@@ -305,7 +348,8 @@ int main(void)
           last_telemetry_ms = now;
           telemetry_task(sensors, junction.state, true, line_position, line_error,
                          left_feedback, right_feedback, left_duty, right_duty,
-                         left_encoder_count, right_encoder_count);
+                         left_encoder_count, right_encoder_count,
+                         imu_ready, gyro_z_dps, angular_accel_z_dps2);
         }
       }
 
@@ -315,7 +359,8 @@ int main(void)
         last_telemetry_ms = now;
         telemetry_task(sensors, junction.state, line_valid, line_position, line_error,
                        left_feedback, right_feedback, left_duty, right_duty,
-                       left_encoder_count, right_encoder_count);
+                       left_encoder_count, right_encoder_count,
+                       imu_ready, gyro_z_dps, angular_accel_z_dps2);
       }
     }
 
@@ -369,6 +414,35 @@ void SystemClock_Config(void)
   RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
 
   if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_4) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+
+/**
+  * @brief I2C1 Initialization Function
+  * @retval None
+  */
+static void MX_I2C1_Init(void)
+{
+  hi2c1.Instance = I2C1;
+  hi2c1.Init.Timing = 0x00D00E28;
+  hi2c1.Init.OwnAddress1 = 0U;
+  hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
+  hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
+  hi2c1.Init.OwnAddress2 = 0U;
+  hi2c1.Init.OwnAddress2Masks = I2C_OA2_NOMASK;
+  hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
+  hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
+  if (HAL_I2C_Init(&hi2c1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_I2CEx_ConfigAnalogFilter(&hi2c1, I2C_ANALOGFILTER_ENABLE) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_I2CEx_ConfigDigitalFilter(&hi2c1, 0U) != HAL_OK)
   {
     Error_Handler();
   }
@@ -711,24 +785,102 @@ static void set_wheel_direction(GPIO_TypeDef *forward_port, uint16_t forward_pin
                     (duty < 0.0f) ? GPIO_PIN_SET : GPIO_PIN_RESET);
 }
 
+static HAL_StatusTypeDef mpu6050_write(uint8_t reg, uint8_t value)
+{
+  return HAL_I2C_Mem_Write(&hi2c1, MPU6050_ADDR, reg,
+                           I2C_MEMADD_SIZE_8BIT, &value, 1U, 100U);
+}
+
+static HAL_StatusTypeDef mpu6050_read(uint8_t reg, uint8_t *data, uint16_t length)
+{
+  return HAL_I2C_Mem_Read(&hi2c1, MPU6050_ADDR, reg,
+                          I2C_MEMADD_SIZE_8BIT, data, length, 100U);
+}
+
+static bool mpu6050_init(void)
+{
+  uint8_t who_am_i = 0U;
+  if (HAL_I2C_IsDeviceReady(&hi2c1, MPU6050_ADDR, 2U, 100U) != HAL_OK)
+    return false;
+  if (mpu6050_read(MPU6050_REG_WHO_AM_I, &who_am_i, 1U) != HAL_OK)
+    return false;
+  if ((who_am_i != 0x68U) && (who_am_i != 0x70U))
+    return false;
+  if (mpu6050_write(MPU6050_REG_PWR_MGMT_1, 0x00U) != HAL_OK)
+    return false;
+  HAL_Delay(100U);
+  if (mpu6050_write(MPU6050_REG_SMPLRT_DIV, 0x09U) != HAL_OK)
+    return false;
+  if (mpu6050_write(MPU6050_REG_CONFIG, 0x03U) != HAL_OK)
+    return false;
+  if (mpu6050_write(MPU6050_REG_GYRO_CONFIG, 0x00U) != HAL_OK)
+    return false;
+  return true;
+}
+
+static bool mpu6050_calibrate(float *gyro_z_bias)
+{
+  int32_t sum = 0;
+  uint8_t data[2];
+  for (uint32_t i = 0U; i < IMU_BIAS_SAMPLES; i++) {
+    if (mpu6050_read(MPU6050_REG_GYRO_ZOUT_H, data, 2U) != HAL_OK)
+      return false;
+    sum += (int16_t)(((uint16_t)data[0] << 8) | data[1]);
+    HAL_Delay(5U);
+  }
+  *gyro_z_bias = ((float)sum / (float)IMU_BIAS_SAMPLES) /
+                 MPU6050_GYRO_SENSITIVITY;
+  return true;
+}
+
+static bool mpu6050_read_z(float *gyro_z_dps, float *angular_accel_z_dps2,
+                           float gyro_z_bias, uint32_t now_ms)
+{
+  static bool previous_valid = false;
+  static uint32_t previous_ms = 0U;
+  static float previous_rate = 0.0f;
+  static float acceleration_filtered = 0.0f;
+  uint8_t data[2];
+  if (mpu6050_read(MPU6050_REG_GYRO_ZOUT_H, data, 2U) != HAL_OK)
+    return false;
+  int16_t raw = (int16_t)(((uint16_t)data[0] << 8) | data[1]);
+  float rate = ((float)raw / MPU6050_GYRO_SENSITIVITY) - gyro_z_bias;
+  float acceleration = 0.0f;
+  if (previous_valid) {
+    float dt = (float)(now_ms - previous_ms) / 1000.0f;
+    if ((dt > 0.0f) && (dt <= 0.2f))
+      acceleration = (rate - previous_rate) / dt;
+  }
+  acceleration_filtered += 0.20f * (acceleration - acceleration_filtered);
+  *gyro_z_dps = rate;
+  *angular_accel_z_dps2 = acceleration_filtered;
+  previous_rate = rate;
+  previous_ms = now_ms;
+  previous_valid = true;
+  return true;
+}
+
 static void telemetry_task(const uint8_t sensors[8], junction_state_t junction,
                            bool line_valid,
                            float position, float error, float left_feedback,
                            float right_feedback, float left_duty,
                            float right_duty, uint32_t left_count,
-                           uint32_t right_count)
+                           uint32_t right_count, bool imu_ready,
+                           float gyro_z_dps, float angular_accel_z_dps2)
 {
   /* F=follow, C=crossing, L/R=turning, S=stopped. */
   static const char state_letters[] = "FCLRS";
 
   debug_uart_printf(
       "S:%u%u%u%u%u%u%u%u %c%c p%.1f e%.1f L%.0f R%.0f | "
-      "EA%.0f EB%.0f CL%lu CR%lu\r\n",
+      "EA%.0f EB%.0f CL%lu CR%lu Gz%.1f Az%.1f\r\n",
       sensors[0], sensors[1], sensors[2], sensors[3], sensors[4], sensors[5],
       sensors[6], sensors[7], state_letters[junction],
       line_valid ? 'V' : 'X', position, error,
       left_duty, right_duty, left_feedback, right_feedback,
-      (unsigned long)left_count, (unsigned long)right_count);
+      (unsigned long)left_count, (unsigned long)right_count,
+      imu_ready ? gyro_z_dps : 0.0f,
+      imu_ready ? angular_accel_z_dps2 : 0.0f);
 }
 
 /* USER CODE END 4 */
