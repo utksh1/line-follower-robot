@@ -120,7 +120,7 @@ static void set_wheel_direction(GPIO_TypeDef *forward_port, uint16_t forward_pin
                                 GPIO_TypeDef *reverse_port, uint16_t reverse_pin,
                                 float duty);
 static void telemetry_task(const uint8_t sensors[8], junction_state_t junction,
-                           bool line_valid,
+                           bool line_valid, curve_mode_t mode,
                            float position, float error, float left_feedback,
                            float right_feedback, float left_duty,
                            float right_duty, uint32_t left_count,
@@ -207,6 +207,7 @@ int main(void)
     static curve_encoder_state_t left_enc = {0};
     static curve_encoder_state_t right_enc = {0};
     static curve_pid_state_t line_pid = {0};
+    static curve_mode_state_t curve_mode = {0};
     static float line_position = 3.5f;
     static float line_error = 0.0f;
     static float left_feedback = 0.0f;
@@ -237,6 +238,9 @@ int main(void)
           angular_accel_z_dps2 = 0.0f;
         }
       }
+
+      curve_mode_t active_mode = curve_mode_update(&curve_mode, imu_ready,
+                                                   gyro_z_dps);
 
       bool line_valid = curve_line_position(sensors, &line_position);
 
@@ -290,17 +294,22 @@ int main(void)
         curve_encoder_trim_reset(&left_enc, &left_encoder_correction);
         curve_encoder_trim_reset(&right_enc, &right_encoder_correction);
         curve_pid_reset(&line_pid);
+        if (junction.state == JUNCTION_STOPPED) {
+          curve_mode_reset(&curve_mode);
+          active_mode = CURVE_MODE_NORMAL;
+        }
         set_motor_duty(0.0f, 0.0f);
       } else {
         last_drive_ms = now;
         curve_output_t curve = curve_pid_step(
-            &line_pid, line_position, (float)CONTROL_PERIOD_MS / 1000.0f);
+            &line_pid, line_position, (float)CONTROL_PERIOD_MS / 1000.0f,
+            active_mode, curve_mode.gz_filtered);
         line_error = curve.error;
 
         float left_target = curve.left_target;
         float right_target = curve.right_target;
 
-        if (!curve_encoder_trim_allowed(line_error)) {
+        if (!curve_encoder_trim_allowed(active_mode, line_error)) {
           curve_encoder_trim_reset(&left_enc, &left_encoder_correction);
           curve_encoder_trim_reset(&right_enc, &right_encoder_correction);
         }
@@ -323,15 +332,15 @@ int main(void)
                            (RIGHT_ENCODER_COUNTS_PER_REV *
                             (float)encoder_elapsed_ms);
 
-          /* Encoder targets follow IR-adjusted wheel duties while near straight. */
+          /* Encoder targets follow IR-adjusted wheel duties in Normal straight mode. */
           curve_encoder_trim_update(
-              &left_enc, &left_encoder_correction, line_error,
+              &left_enc, &left_encoder_correction, active_mode, line_error,
               left_target, CURVE_BASE_DUTY, ENCODER_TARGET_RPM, left_feedback,
               sample_dt_seconds(now, &left_pid_ms),
               ENCODER_PID_KP, ENCODER_PID_KI, ENCODER_PID_KD,
               ENCODER_PID_LIMIT);
           curve_encoder_trim_update(
-              &right_enc, &right_encoder_correction, line_error,
+              &right_enc, &right_encoder_correction, active_mode, line_error,
               right_target, CURVE_BASE_DUTY, ENCODER_TARGET_RPM, right_feedback,
               sample_dt_seconds(now, &right_pid_ms),
               ENCODER_PID_KP, ENCODER_PID_KI, ENCODER_PID_KD,
@@ -346,7 +355,8 @@ int main(void)
 
         if ((uint32_t)(now - last_telemetry_ms) >= TELEMETRY_PERIOD_MS) {
           last_telemetry_ms = now;
-          telemetry_task(sensors, junction.state, true, line_position, line_error,
+          telemetry_task(sensors, junction.state, true, active_mode,
+                         line_position, line_error,
                          left_feedback, right_feedback, left_duty, right_duty,
                          left_encoder_count, right_encoder_count,
                          imu_ready, gyro_z_dps, angular_accel_z_dps2);
@@ -357,7 +367,8 @@ int main(void)
       if ((!line_valid || (junction.state != JUNCTION_FOLLOW)) &&
           (uint32_t)(now - last_telemetry_ms) >= TELEMETRY_PERIOD_MS) {
         last_telemetry_ms = now;
-        telemetry_task(sensors, junction.state, line_valid, line_position, line_error,
+        telemetry_task(sensors, junction.state, line_valid, active_mode,
+                       line_position, line_error,
                        left_feedback, right_feedback, left_duty, right_duty,
                        left_encoder_count, right_encoder_count,
                        imu_ready, gyro_z_dps, angular_accel_z_dps2);
@@ -861,22 +872,23 @@ static bool mpu6050_read_z(float *gyro_z_dps, float *angular_accel_z_dps2,
 }
 
 static void telemetry_task(const uint8_t sensors[8], junction_state_t junction,
-                           bool line_valid,
+                           bool line_valid, curve_mode_t mode,
                            float position, float error, float left_feedback,
                            float right_feedback, float left_duty,
                            float right_duty, uint32_t left_count,
                            uint32_t right_count, bool imu_ready,
                            float gyro_z_dps, float angular_accel_z_dps2)
 {
-  /* F=follow, C=crossing, L/R=turning, S=stopped. */
+  /* F=follow, C=crossing, L/R=turning, S=stopped; N=normal, M=smooth. */
   static const char state_letters[] = "FCLRS";
+  char mode_letter = (mode == CURVE_MODE_SMOOTH) ? 'M' : 'N';
 
   debug_uart_printf(
-      "S:%u%u%u%u%u%u%u%u %c%c p%.1f e%.1f L%.0f R%.0f | "
+      "S:%u%u%u%u%u%u%u%u %c%c%c p%.1f e%.1f L%.0f R%.0f | "
       "EA%.0f EB%.0f CL%lu CR%lu Gz%.1f Az%.1f\r\n",
       sensors[0], sensors[1], sensors[2], sensors[3], sensors[4], sensors[5],
       sensors[6], sensors[7], state_letters[junction],
-      line_valid ? 'V' : 'X', position, error,
+      line_valid ? 'V' : 'X', mode_letter, position, error,
       left_duty, right_duty, left_feedback, right_feedback,
       (unsigned long)left_count, (unsigned long)right_count,
       imu_ready ? gyro_z_dps : 0.0f,
