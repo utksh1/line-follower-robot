@@ -37,6 +37,7 @@
 #define CURVE_IMU_EXIT_DPS              15.0f
 #define CURVE_IMU_ENTER_SAMPLES         3U
 #define CURVE_IMU_EXIT_SAMPLES          15U
+#define CURVE_IMU_IR_ENTER_ERROR        1.5f
 
 /* Signed Gz curve hold in Smooth mode (left turn: Gz > 0 -> L < R). */
 #define CURVE_IMU_FF_GAIN               0.07f
@@ -78,8 +79,8 @@ typedef struct {
 float curve_clamp_float(float value, float minimum, float maximum);
 bool curve_line_position(const uint8_t sensors[8], float *position);
 void curve_mode_reset(curve_mode_state_t *state);
-curve_mode_t curve_mode_update(curve_mode_state_t *state, bool imu_ready,
-                               float gyro_z_dps);
+curve_mode_t curve_mode_update(curve_mode_state_t *state, bool enabled,
+                               float line_error, float gyro_z_dps);
 void curve_pid_reset(curve_pid_state_t *state);
 curve_output_t curve_pid_step(curve_pid_state_t *state, float line_position,
                               float dt_s, curve_mode_t mode, float gz_filtered);

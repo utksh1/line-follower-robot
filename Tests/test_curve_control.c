@@ -50,41 +50,46 @@ int main(void)
   pattern_to_sensors("00000000", sensors);
   check("all white rejected", !curve_line_position(sensors, &pos));
 
-  /* IMU mode classifier: straight snaps stay Normal, sustained curve enters Smooth. */
+  /* IMU mode classifier: straight snaps stay Normal, sustained curve or abrupt IR error enters Smooth. */
   curve_mode_state_t mstate = {0};
   curve_mode_t mode = CURVE_MODE_NORMAL;
   for (int i = 0; i < 20; i++) {
-    mode = curve_mode_update(&mstate, true, 22.1f);
+    mode = curve_mode_update(&mstate, true, 0.5f, 22.1f);
   }
   check("repeated 22.1 dps straight jitter stays Normal", mode == CURVE_MODE_NORMAL);
 
   curve_mode_reset(&mstate);
-  mode = curve_mode_update(&mstate, true, 45.0f);
-  mode = curve_mode_update(&mstate, true, 0.0f);
+  mode = curve_mode_update(&mstate, true, 0.0f, 45.0f);
+  mode = curve_mode_update(&mstate, true, 0.0f, 0.0f);
   check("single 45 dps spike stays Normal", mode == CURVE_MODE_NORMAL);
 
   curve_mode_reset(&mstate);
+  mode = curve_mode_update(&mstate, true, 2.0f, -2.7f);
+  check("abrupt curve IR error >= 1.5 enters Smooth immediately",
+        mode == CURVE_MODE_SMOOTH);
+
+  curve_mode_reset(&mstate);
   for (int i = 0; i < 12; i++) {
-    mode = curve_mode_update(&mstate, true, 35.0f);
+    mode = curve_mode_update(&mstate, true, 0.0f, 35.0f);
   }
   check("sustained 35 dps enters Smooth", mode == CURVE_MODE_SMOOTH);
 
   for (int i = 0; i < 5; i++) {
-    mode = curve_mode_update(&mstate, true, 0.0f);
+    mode = curve_mode_update(&mstate, true, 0.0f, 0.0f);
   }
   check("brief S-curve zero-crossing keeps Smooth", mode == CURVE_MODE_SMOOTH);
 
   for (int i = 0; i < 25; i++) {
-    mode = curve_mode_update(&mstate, true, 0.0f);
+    mode = curve_mode_update(&mstate, true, 0.0f, 0.0f);
   }
   check("sustained straight returns to Normal", mode == CURVE_MODE_NORMAL);
 
   for (int i = 0; i < 12; i++) {
-    mode = curve_mode_update(&mstate, true, -60.0f);
+    mode = curve_mode_update(&mstate, true, 0.0f, -60.0f);
   }
   check("sustained negative rate enters Smooth", mode == CURVE_MODE_SMOOTH);
-  mode = curve_mode_update(&mstate, false, -60.0f);
-  check("IMU failure resets to Normal and clears filter",
+  mode = curve_mode_update(&mstate, false, 2.0f, -60.0f);
+  check("pivot or IMU disable resets to Normal and clears filter",
         (mode == CURVE_MODE_NORMAL) && near(mstate.gz_filtered, 0.0f) &&
         (mstate.enter_samples == 0U) && (mstate.exit_samples == 0U));
 
@@ -96,10 +101,12 @@ int main(void)
         near(out.left_target, 88.0f) && near(out.right_target, 88.0f));
 
   curve_pid_reset(&state);
+  (void)curve_pid_step(&state, 3.5f, 0.01f, CURVE_MODE_NORMAL, 0.0f);
   out = curve_pid_step(&state, 3.0f, 0.01f, CURVE_MODE_NORMAL, 0.0f);
-  check("Normal near-center step is calm without D-kick wobble",
-        near(out.error, -0.5f) && (fabsf(out.steering) < 3.0f) &&
-        (out.base_duty > 86.0f) && (out.left_target < out.right_target));
+  check("Normal near-center step with D-term stays controlled",
+        near(out.error, -0.5f) && (-6.0f < out.steering) &&
+        (out.steering < -4.0f) && (out.base_duty > 86.0f) &&
+        (out.left_target < out.right_target));
 
   curve_pid_reset(&state);
   out = curve_pid_step(&state, 0.0f, 0.01f, CURVE_MODE_SMOOTH, 0.0f);

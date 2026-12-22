@@ -77,10 +77,10 @@ void curve_mode_reset(curve_mode_state_t *state)
   state->exit_samples = 0U;
 }
 
-curve_mode_t curve_mode_update(curve_mode_state_t *state, bool imu_ready,
-                               float gyro_z_dps)
+curve_mode_t curve_mode_update(curve_mode_state_t *state, bool enabled,
+                               float line_error, float gyro_z_dps)
 {
-  if (!imu_ready) {
+  if (!enabled) {
     curve_mode_reset(state);
     return CURVE_MODE_NORMAL;
   }
@@ -88,7 +88,11 @@ curve_mode_t curve_mode_update(curve_mode_state_t *state, bool imu_ready,
   state->gz_filtered += CURVE_IMU_EMA_ALPHA * (gyro_z_dps - state->gz_filtered);
   float abs_gz = abs_float(state->gz_filtered);
 
-  if (state->mode == CURVE_MODE_NORMAL) {
+  if (abs_float(line_error) >= CURVE_IMU_IR_ENTER_ERROR) {
+    state->mode = CURVE_MODE_SMOOTH;
+    state->enter_samples = 0U;
+    state->exit_samples = 0U;
+  } else if (state->mode == CURVE_MODE_NORMAL) {
     state->enter_samples = (abs_gz >= CURVE_IMU_ENTER_DPS) ?
         (uint8_t)(state->enter_samples + 1U) : 0U;
     state->exit_samples = 0U;

@@ -239,13 +239,18 @@ int main(void)
         }
       }
 
-      curve_mode_t active_mode = curve_mode_update(&curve_mode, imu_ready,
-                                                   gyro_z_dps);
-
       bool line_valid = curve_line_position(sensors, &line_position);
 
       junction = junction_step(junction, sensors, now,
                                (left_encoder_count + right_encoder_count) / 2U);
+
+      bool mode_enabled = imu_ready &&
+          (junction.state != JUNCTION_TURN_LEFT) &&
+          (junction.state != JUNCTION_TURN_RIGHT) &&
+          (junction.state != JUNCTION_STOPPED);
+      float mode_error = line_valid ? (line_position - 3.5f) : 0.0f;
+      curve_mode_t active_mode = curve_mode_update(&curve_mode, mode_enabled,
+                                                   mode_error, gyro_z_dps);
 
       /* While confirming a single half-black arm on a valid line, keep carving
        * smoothly so ~60-degree bends do not pause straight before turning. */
@@ -294,10 +299,6 @@ int main(void)
         curve_encoder_trim_reset(&left_enc, &left_encoder_correction);
         curve_encoder_trim_reset(&right_enc, &right_encoder_correction);
         curve_pid_reset(&line_pid);
-        if (junction.state == JUNCTION_STOPPED) {
-          curve_mode_reset(&curve_mode);
-          active_mode = CURVE_MODE_NORMAL;
-        }
         set_motor_duty(0.0f, 0.0f);
       } else {
         last_drive_ms = now;
