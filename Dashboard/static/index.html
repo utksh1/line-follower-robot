@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Line Follower Live Dashboard &amp; Control</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="car-link disconnected" id="carLinkBadge">
+        <span class="pulse-dot" id="connDot"></span>
+        <span id="carLinkLabel">NOT CONNECTED TO CAR</span>
+      </div>
+      <div>
+        <h1>STM32 Line Follower Cockpit</h1>
+        <p class="subtitle mono" id="connText">Disconnected — select /tmp/cu.c3-ble, Direct Web BLE, Simulator, or Replay</p>
+      </div>
+    </div>
+
+    <div class="source-controls">
+      <div class="tab-group" role="tablist" aria-label="Telemetry Source">
+        <button class="tab active" data-source="bridge" id="tabBridge">Serial / BLE Bridge</button>
+        <button class="tab" data-source="webble" id="tabWebBle">Direct Web BLE</button>
+        <button class="tab" data-source="sim" id="tabSim">Simulator</button>
+        <button class="tab" data-source="replay" id="tabReplay">Replay Log</button>
+      </div>
+
+      <div class="source-bar" id="barBridge">
+        <select id="portSelect" aria-label="Serial Port"></select>
+        <button class="btn ghost" id="btnRefreshPorts" title="Refresh serial ports">Refresh</button>
+        <button class="btn primary" id="btnBridgeConnect">Connect</button>
+      </div>
+
+      <div class="source-bar hidden" id="barWebBle">
+        <button class="btn primary" id="btnWebBleConnect">Connect C3-BLE (Chrome)</button>
+      </div>
+
+      <div class="source-bar hidden" id="barSim">
+        <button class="btn primary" id="btnSimToggle">Start Sim</button>
+        <button class="btn ghost" id="btnSimReset">Reset Track</button>
+      </div>
+
+      <div class="source-bar hidden" id="barReplay">
+        <button class="btn primary" id="btnReplayOpen">Load / Paste Log</button>
+        <button class="btn ghost" id="btnReplayPlay">Play</button>
+        <select id="replaySpeed" aria-label="Replay Speed">
+          <option value="0.25">0.25x</option>
+          <option value="0.5">0.5x</option>
+          <option value="1" selected>1x</option>
+          <option value="2">2x</option>
+        </select>
+      </div>
+
+      <button class="btn estop" id="btnEStop" title="Emergency Stop (Spacebar)">E-STOP</button>
+    </div>
+  </header>
+
+  <section class="hud-strip">
+    <div class="hud-card mode-card" id="modeCard">
+      <div class="hud-label">Active Control Mode</div>
+      <div class="mode-row">
+        <span class="mode-badge normal" id="modeBadge">NORMAL</span>
+        <span class="pill" id="drivePill">AUTO</span>
+        <span class="pill" id="juncPill">STOPPED</span>
+        <span class="pill" id="linePill">LINE X</span>
+      </div>
+      <div class="hud-sub" id="modeReason">Waiting for telemetry...</div>
+    </div>
+
+    <div class="hud-card ir-card">
+      <div class="hud-top">
+        <span class="hud-label">IR Array (S1 Left → S8 Right)</span>
+        <span class="mono" id="irText">S:00000000 · p 3.5 · e 0.0</span>
+      </div>
+      <div class="ir-leds" id="irLeds">
+        <div class="ir-led"><span>S1</span></div>
+        <div class="ir-led"><span>S2</span></div>
+        <div class="ir-led"><span>S3</span></div>
+        <div class="ir-led"><span>S4</span></div>
+        <div class="ir-led"><span>S5</span></div>
+        <div class="ir-led"><span>S6</span></div>
+        <div class="ir-led"><span>S7</span></div>
+        <div class="ir-led"><span>S8</span></div>
+      </div>
+      <div class="error-track" title="Line offset error (-3.5 .. +3.5; |e| >= 1.5 triggers Smooth)">
+        <div class="thresh left"></div>
+        <div class="thresh right"></div>
+        <div class="center-tick"></div>
+        <div class="error-needle" id="errorNeedle"></div>
+      </div>
+    </div>
+
+    <div class="hud-card metric-card">
+      <div class="hud-label">IMU Gyro Z / Accel</div>
+      <div class="metric-main mono" id="imuMain">0.0 <small>dps</small></div>
+      <div class="hud-sub mono" id="imuSub">Gf 0.0 dps · Az 0.0 dps²</div>
+    </div>
+
+    <div class="hud-card metric-card">
+      <div class="hud-label">Motors L / R PWM</div>
+      <div class="pwm-bars">
+        <div class="pwm-row">
+          <span class="mono">L</span>
+          <div class="bi-bar"><div class="bi-fill" id="pwmFillL"></div></div>
+          <span class="mono val" id="pwmValL">0%</span>
+        </div>
+        <div class="pwm-row">
+          <span class="mono">R</span>
+          <div class="bi-bar"><div class="bi-fill" id="pwmFillR"></div></div>
+          <span class="mono val" id="pwmValR">0%</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="hud-card metric-card">
+      <div class="hud-label">Encoders RPM &amp; Ticks</div>
+      <div class="metric-main mono" id="rpmMain">0 / 0 <small>RPM</small></div>
+      <div class="hud-sub mono" id="tickSub">CL 0 · CR 0 · 0.0 Hz</div>
+    </div>
+  </section>
+
+  <main class="workspace">
+    <section class="left-col">
+      <div class="panel canvas-panel">
+        <div class="panel-head">
+          <div>
+            <h2>Top-Down Robot Animation &amp; Path</h2>
+            <span class="panel-sub mono" id="poseText">x 0 · y 0 · heading 0.0°</span>
+          </div>
+          <div class="panel-actions">
+            <label class="toggle"><input type="checkbox" id="chkFollowCam" checked /> Follow Car</label>
+            <label class="toggle"><input type="checkbox" id="chkShowTrail" checked /> Trail</label>
+            <button class="btn tiny ghost" id="btnZeroPose">Zero Pose</button>
+            <button class="btn tiny ghost" id="btnClearTrail">Clear Trail</button>
+            <button class="btn tiny ghost" id="btnZoomOut">-</button>
+            <button class="btn tiny ghost" id="btnZoomIn">+</button>
+          </div>
+        </div>
+        <div class="canvas-wrap">
+          <canvas id="carCanvas"></canvas>
+          <div class="canvas-legend">
+            <span><i class="swatch normal"></i> Normal</span>
+            <span><i class="swatch smooth"></i> Smooth</span>
+            <span><i class="swatch turn"></i> Corner/Pivot</span>
+            <span><i class="swatch manual"></i> Manual</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="charts-grid">
+        <div class="panel chart-panel">
+          <div class="panel-head">
+            <h2>IMU Angular Velocity (Gz / Gf dps)</h2>
+            <span class="panel-sub mono">Thresholds: ±25 enter / ±15 exit</span>
+          </div>
+          <canvas id="imuChart"></canvas>
+        </div>
+
+        <div class="panel chart-panel">
+          <div class="panel-head">
+            <h2>Motor PWM (L / R %) &amp; Line Error (e)</h2>
+            <span class="panel-sub mono" id="statsText">Smooth: 0% · Switches: 0</span>
+          </div>
+          <canvas id="driveChart"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <aside class="right-col">
+      <div class="panel control-panel">
+        <div class="panel-head">
+          <h2>Full Car Control Deck</h2>
+          <span class="panel-sub mono" id="txStatus">TX idle</span>
+        </div>
+
+        <div class="segmented" role="group" aria-label="Drive Mode">
+          <button class="seg-btn active" data-drive="auto" id="btnDriveAuto">AUTO (Follow)</button>
+          <button class="seg-btn" data-drive="manual" id="btnDriveManual">MANUAL (Joy)</button>
+          <button class="seg-btn stop" data-drive="stop" id="btnDriveStop">STOP (Park)</button>
+        </div>
+
+        <div class="joystick-section">
+          <div class="joystick-pad" id="joystickPad" tabindex="0" aria-label="Virtual Joystick">
+            <div class="joy-ring"></div>
+            <div class="joy-cross-h"></div>
+            <div class="joy-cross-v"></div>
+            <div class="joy-knob" id="joystickKnob"></div>
+          </div>
+          <div class="joy-readout">
+            <div class="joy-kv"><span>Throttle</span><strong class="mono" id="joyThr">0%</strong></div>
+            <div class="joy-kv"><span>Steer</span><strong class="mono" id="joyStr">0%</strong></div>
+            <div class="joy-kv"><span>Cmd L / R</span><strong class="mono" id="joyLR">0 / 0</strong></div>
+            <p class="joy-hint">Drag knob or hold <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / Arrows. Release auto-stops (<kbd>Space</kbd> = E-STOP).</p>
+            <div class="nudge-grid">
+              <button class="btn tiny ghost" data-nudge="0,-92">Spin L</button>
+              <button class="btn tiny ghost" data-nudge="92,0">Fwd</button>
+              <button class="btn tiny ghost" data-nudge="0,92">Spin R</button>
+              <button class="btn tiny ghost" data-nudge="-92,0">Rev</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="tuning-grid">
+          <div class="field">
+            <div class="field-head">
+              <span>Speed Limit</span>
+              <span class="mono" id="speedCapLabel">100%</span>
+            </div>
+            <input type="range" id="speedCapSlider" min="20" max="100" step="5" value="100" />
+          </div>
+
+          <div class="field">
+            <div class="field-head">
+              <span>Min Drive Floor (Overcome Friction)</span>
+              <span class="mono" id="minFloorLabel">84%</span>
+            </div>
+            <input type="range" id="minFloorSlider" min="0" max="92" step="2" value="84" />
+          </div>
+
+          <div class="field">
+            <div class="field-head"><span>Curve Profile Override</span></div>
+            <div class="segmented small" role="group" aria-label="Curve Profile Override">
+              <button class="seg-btn active" data-prof="auto">Auto IMU</button>
+              <button class="seg-btn" data-prof="normal">Normal</button>
+              <button class="seg-btn" data-prof="smooth">Smooth</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="action-row">
+          <button class="btn ghost" id="btnCalImu" title="Calibrate MPU6050 bias while stopped">Calibrate IMU</button>
+          <button class="btn ghost" id="btnRecord">Record</button>
+          <button class="btn ghost" id="btnExportTxt">Export Log</button>
+          <button class="btn ghost" id="btnExportCsv">Export CSV</button>
+        </div>
+      </div>
+
+      <div class="panel replay-drawer hidden" id="replayDrawer">
+        <div class="panel-head">
+          <h2>Saved Log Replay</h2>
+          <button class="btn tiny ghost" id="btnReplayClose">Hide</button>
+        </div>
+        <div class="preset-row">
+          <button class="btn tiny ghost" id="btnLoadSample">Load Sample Curve + 90° Log</button>
+          <input type="file" id="logFileInput" accept=".txt,.log,.csv" />
+        </div>
+        <textarea id="replayInput" rows="5" placeholder="Paste serial log lines here (S:... Gz... Az...)"></textarea>
+        <div class="replay-footer">
+          <button class="btn primary tiny" id="btnParseReplay">Load Into Timeline</button>
+          <input type="range" id="replayScrubber" min="0" max="0" value="0" />
+          <span class="mono tiny-text" id="replayIndexText">0 / 0</span>
+        </div>
+      </div>
+
+      <div class="panel log-panel">
+        <div class="panel-head">
+          <h2>Live Car Data &amp; Console</h2>
+          <div class="panel-actions">
+            <label class="toggle"><input type="checkbox" id="chkStreamRaw" checked /> Live Stream</label>
+            <button class="btn tiny ghost" id="btnClearLog">Clear</button>
+          </div>
+        </div>
+        <div class="live-frame-bar mono" id="liveFrameBar">Waiting for live telemetry from car...</div>
+        <div class="console-log mono" id="consoleLog"></div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
