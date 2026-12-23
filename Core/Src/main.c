@@ -21,6 +21,7 @@
 #include "curve_control.h"
 #include "debug_uart.h"
 #include "junction.h"
+#include "remote_control.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -49,7 +50,7 @@
 
 #define CONTROL_PERIOD_MS              10U
 #define ENCODER_SAMPLE_PERIOD_MS      100U
-#define TELEMETRY_PERIOD_MS           100U
+#define TELEMETRY_PERIOD_MS            50U
 
 #define SENSOR_ACTIVE_LOW              0U
 
@@ -65,12 +66,12 @@
 #define IMU_BIAS_SAMPLES                200U
 
 /* 90-degree corner / T-junction: outside wheel forward, inside wheel reverse. */
-#define TURN_DUTY                     85.0f
-#define TURN_REVERSE_DUTY             80.0f
+#define TURN_DUTY                     86.0f
+#define TURN_REVERSE_DUTY             96.0f
 
-/* Soft rolling-arc recovery when the line slips off the outer edge. */
-#define RECOVERY_OUTSIDE_DUTY         75.0f
-#define RECOVERY_INSIDE_DUTY          15.0f
+/* Rolling-arc recovery when the line slips off the outer edge. */
+#define RECOVERY_OUTSIDE_DUTY         86.0f
+#define RECOVERY_INSIDE_DUTY          50.0f
 
 /* Keep driving this long through a mixed sensor pattern before stopping. */
 #define MIXED_PATTERN_HOLD_MS         80U
@@ -111,6 +112,7 @@ static float sample_dt_seconds(uint32_t now, uint32_t *last_ms);
 static void set_motor_duty(float left, float right);
 static HAL_StatusTypeDef mpu6050_write(uint8_t reg, uint8_t value);
 static HAL_StatusTypeDef mpu6050_read(uint8_t reg, uint8_t *data, uint16_t length);
+static bool mpu6050_init_mode(bool wait_wake);
 static bool mpu6050_init(void);
 static bool mpu6050_calibrate(float *gyro_z_bias);
 static bool mpu6050_read_z(float *gyro_z_dps, float *angular_accel_z_dps2,
@@ -125,7 +127,9 @@ static void telemetry_task(const uint8_t sensors[8], junction_state_t junction,
                            float right_feedback, float left_duty,
                            float right_duty, uint32_t left_count,
                            uint32_t right_count, bool imu_ready,
-                           float gyro_z_dps, float angular_accel_z_dps2);
+                           float gyro_z_dps, float gz_filtered,
+                           float angular_accel_z_dps2,
+                           const remote_control_state_t *remote);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -167,6 +171,7 @@ int main(void)
   MX_I2C1_Init();
   MX_LPUART1_UART_Init();
   MX_USART1_UART_Init();
+  debug_uart_rx_init();
   MX_TIM2_Init();
   MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
@@ -186,6 +191,9 @@ int main(void)
     imu_ready = false;
     debug_uart_printf("MPU6050 not ready; Z telemetry disabled\r\n");
   }
+
+  remote_control_state_t remote;
+  remote_control_init(&remote);
 
   /* USER CODE END 2 */
 
@@ -220,10 +228,38 @@ int main(void)
     static junction_t junction = {.state = JUNCTION_STOPPED};
     static uint32_t last_drive_ms = 0U;
     static uint32_t last_imu_ms = 0U;
+    static uint32_t last_imu_retry_ms = 0U;
+    static uint8_t imu_fail_count = 0U;
     static float gyro_z_dps = 0.0f;
     static float angular_accel_z_dps2 = 0.0f;
     uint8_t sensors[8] = {0U};
     uint32_t now = HAL_GetTick();
+
+    char cmd_line[64];
+    while (debug_uart_read_line(cmd_line, sizeof(cmd_line))) {
+      remote_control_handle_line(&remote, cmd_line, now);
+      if (remote.drive_mode == REMOTE_DRIVE_STOP) {
+        left_duty = 0.0f;
+        right_duty = 0.0f;
+        set_motor_duty(0.0f, 0.0f);
+      }
+    }
+
+    if (remote.calibrate_requested) {
+      remote.calibrate_requested = false;
+      if ((remote.drive_mode == REMOTE_DRIVE_STOP) ||
+          (junction.state == JUNCTION_STOPPED)) {
+        set_motor_duty(0.0f, 0.0f);
+        curve_mode_reset(&curve_mode);
+        if (mpu6050_init() && mpu6050_calibrate(&gyro_z_bias)) {
+          imu_ready = true;
+          debug_uart_printf("MPU6050 ready; gyro Z bias=%.2f dps\r\n", gyro_z_bias);
+        } else {
+          imu_ready = false;
+          debug_uart_printf("MPU6050 not ready; Z telemetry disabled\r\n");
+        }
+      }
+    }
 
     if ((uint32_t)(now - last_control_ms) >= CONTROL_PERIOD_MS) {
       last_control_ms = now;
@@ -231,89 +267,41 @@ int main(void)
 
       if (imu_ready && ((uint32_t)(now - last_imu_ms) >= IMU_UPDATE_PERIOD_MS)) {
         last_imu_ms = now;
-        if (!mpu6050_read_z(&gyro_z_dps, &angular_accel_z_dps2,
-                            gyro_z_bias, now)) {
-          imu_ready = false;
-          gyro_z_dps = 0.0f;
-          angular_accel_z_dps2 = 0.0f;
+        if (mpu6050_read_z(&gyro_z_dps, &angular_accel_z_dps2,
+                           gyro_z_bias, now)) {
+          imu_fail_count = 0U;
+        } else {
+          imu_fail_count++;
+          if (imu_fail_count >= 5U) {
+            imu_ready = false;
+            imu_fail_count = 0U;
+            last_imu_retry_ms = now;
+            gyro_z_dps = 0.0f;
+            angular_accel_z_dps2 = 0.0f;
+          }
+        }
+      } else if (!imu_ready && ((uint32_t)(now - last_imu_retry_ms) >= 500U)) {
+        last_imu_retry_ms = now;
+        HAL_I2C_DeInit(&hi2c1);
+        MX_I2C1_Init();
+        if (mpu6050_init_mode(false)) {
+          imu_ready = true;
+          imu_fail_count = 0U;
+          last_imu_ms = now;
         }
       }
 
       bool line_valid = curve_line_position(sensors, &line_position);
+      remote_control_tick(&remote, now);
+      curve_mode_t active_mode = CURVE_MODE_NORMAL;
 
-      junction = junction_step(junction, sensors, now,
-                               (left_encoder_count + right_encoder_count) / 2U);
-
-      bool mode_enabled = imu_ready &&
-          (junction.state != JUNCTION_TURN_LEFT) &&
-          (junction.state != JUNCTION_TURN_RIGHT) &&
-          (junction.state != JUNCTION_STOPPED);
-      float mode_error = line_valid ? (line_position - 3.5f) : 0.0f;
-      curve_mode_t active_mode = curve_mode_update(&curve_mode, mode_enabled,
-                                                   mode_error, gyro_z_dps);
-
-      /* While confirming a single half-black arm on a valid line, keep carving
-       * smoothly so ~60-degree bends do not pause straight before turning. */
-      bool single_arm_curve = (junction.state == JUNCTION_CROSSING) &&
-          ((junction.left_samples == 0U) || (junction.right_samples == 0U)) &&
-          line_valid;
-
-      if (((junction.state == JUNCTION_CROSSING) && !single_arm_curve) ||
-          (junction.state == JUNCTION_TURN_LEFT) ||
-          (junction.state == JUNCTION_TURN_RIGHT)) {
-        if (junction.state == JUNCTION_CROSSING) {
-          /* Straight on, keeping the last encoder trim for each wheel. */
-          left_duty = curve_clamp_float(CURVE_BASE_DUTY + left_encoder_correction,
-                                        0.0f, CURVE_MAX_DUTY);
-          right_duty = curve_clamp_float(CURVE_BASE_DUTY + right_encoder_correction,
-                                         0.0f, CURVE_MAX_DUTY);
-          set_motor_duty(left_duty, right_duty);
-        } else {
-          bool turning_left = junction.state == JUNCTION_TURN_LEFT;
-          bool corner = junction.turn_min_counts > 0U;
-          float outside = corner ? TURN_DUTY : RECOVERY_OUTSIDE_DUTY;
-          float inside = corner ? -TURN_REVERSE_DUTY : RECOVERY_INSIDE_DUTY;
-          left_duty = turning_left ? inside : outside;
-          right_duty = turning_left ? outside : inside;
-          set_motor_duty(left_duty, right_duty);
-        }
-        last_drive_ms = now;
-
-        /* Line PID and speed sampling restart cleanly after the junction. */
-        line_error = 0.0f;
-        curve_pid_reset(&line_pid);
-        previous_left_count = left_encoder_count;
-        previous_right_count = right_encoder_count;
-        last_encoder_ms = now;
-      } else if (!line_valid && (junction.state == JUNCTION_FOLLOW) &&
-                 any_black(sensors) &&
-                 ((uint32_t)(now - last_drive_ms) < MIXED_PATTERN_HOLD_MS)) {
-        /* Part of a bar seen at an angle: keep the last drive for a moment so
-         * the robot does not freeze on it. */
-        line_pid.previous_error_valid = false;
-      } else if (!line_valid || (junction.state == JUNCTION_STOPPED)) {
-        /* Lost or ambiguous line: stop instead of driving blindly. */
-        line_error = 0.0f;
-        left_duty = 0.0f;
-        right_duty = 0.0f;
+      if (remote.drive_mode != REMOTE_DRIVE_AUTO) {
+        junction = (junction_t){.state = JUNCTION_STOPPED};
         curve_encoder_trim_reset(&left_enc, &left_encoder_correction);
         curve_encoder_trim_reset(&right_enc, &right_encoder_correction);
         curve_pid_reset(&line_pid);
-        set_motor_duty(0.0f, 0.0f);
-      } else {
-        last_drive_ms = now;
-        curve_output_t curve = curve_pid_step(
-            &line_pid, line_position, (float)CONTROL_PERIOD_MS / 1000.0f,
-            active_mode, curve_mode.gz_filtered);
-        line_error = curve.error;
-
-        float left_target = curve.left_target;
-        float right_target = curve.right_target;
-
-        if (!curve_encoder_trim_allowed(active_mode, line_error)) {
-          curve_encoder_trim_reset(&left_enc, &left_encoder_correction);
-          curve_encoder_trim_reset(&right_enc, &right_encoder_correction);
-        }
+        curve_mode_reset(&curve_mode);
+        line_error = line_valid ? (line_position - 3.5f) : 0.0f;
 
         uint32_t encoder_elapsed_ms = now - last_encoder_ms;
         if (encoder_elapsed_ms >= ENCODER_SAMPLE_PERIOD_MS) {
@@ -321,7 +309,6 @@ int main(void)
           uint32_t current_right_count = right_encoder_count;
           uint32_t left_delta = current_left_count - previous_left_count;
           uint32_t right_delta = current_right_count - previous_right_count;
-
           previous_left_count = current_left_count;
           previous_right_count = current_right_count;
           last_encoder_ms = now;
@@ -332,47 +319,209 @@ int main(void)
           right_feedback = ((float)right_delta * 60000.0f) /
                            (RIGHT_ENCODER_COUNTS_PER_REV *
                             (float)encoder_elapsed_ms);
-
-          /* Encoder targets follow IR-adjusted wheel duties in Normal straight mode. */
-          curve_encoder_trim_update(
-              &left_enc, &left_encoder_correction, active_mode, line_error,
-              left_target, CURVE_BASE_DUTY, ENCODER_TARGET_RPM, left_feedback,
-              sample_dt_seconds(now, &left_pid_ms),
-              ENCODER_PID_KP, ENCODER_PID_KI, ENCODER_PID_KD,
-              ENCODER_PID_LIMIT);
-          curve_encoder_trim_update(
-              &right_enc, &right_encoder_correction, active_mode, line_error,
-              right_target, CURVE_BASE_DUTY, ENCODER_TARGET_RPM, right_feedback,
-              sample_dt_seconds(now, &right_pid_ms),
-              ENCODER_PID_KP, ENCODER_PID_KI, ENCODER_PID_KD,
-              ENCODER_PID_LIMIT);
         }
 
-        left_duty = curve_clamp_float(left_target + left_encoder_correction,
-                                      0.0f, CURVE_MAX_DUTY);
-        right_duty = curve_clamp_float(right_target + right_encoder_correction,
-                                       0.0f, CURVE_MAX_DUTY);
+        if (remote.drive_mode == REMOTE_DRIVE_MANUAL) {
+          float desired_left = curve_clamp_float(remote.manual_left,
+                                                 -CURVE_MAX_DUTY, CURVE_MAX_DUTY);
+          float desired_right = curve_clamp_float(remote.manual_right,
+                                                  -CURVE_MAX_DUTY, CURVE_MAX_DUTY);
+          left_duty = curve_slew_duty(left_duty, desired_left,
+                                      CURVE_MANUAL_SLEW_STEP,
+                                      CURVE_START_KICK_DUTY);
+          right_duty = curve_slew_duty(right_duty, desired_right,
+                                       CURVE_MANUAL_SLEW_STEP,
+                                       CURVE_START_KICK_DUTY);
+        } else {
+          left_duty = 0.0f;
+          right_duty = 0.0f;
+        }
         set_motor_duty(left_duty, right_duty);
+      } else {
+        junction = junction_step(junction, sensors, now,
+                                 (left_encoder_count + right_encoder_count) / 2U);
 
-        if ((uint32_t)(now - last_telemetry_ms) >= TELEMETRY_PERIOD_MS) {
-          last_telemetry_ms = now;
-          telemetry_task(sensors, junction.state, true, active_mode,
-                         line_position, line_error,
-                         left_feedback, right_feedback, left_duty, right_duty,
-                         left_encoder_count, right_encoder_count,
-                         imu_ready, gyro_z_dps, angular_accel_z_dps2);
+        bool soft_recovery =
+            ((junction.state == JUNCTION_TURN_LEFT) ||
+             (junction.state == JUNCTION_TURN_RIGHT)) &&
+            (junction.turn_min_counts == 0U);
+        bool corner_pivot =
+            ((junction.state == JUNCTION_TURN_LEFT) ||
+             (junction.state == JUNCTION_TURN_RIGHT)) &&
+            (junction.turn_min_counts > 0U);
+        bool mode_enabled =
+            !corner_pivot && (junction.state != JUNCTION_STOPPED);
+        float mode_error = line_valid ? (line_position - 3.5f) :
+            (soft_recovery ?
+                ((junction.state == JUNCTION_TURN_LEFT) ?
+                    -CURVE_IMU_IR_ENTER_ERROR : CURVE_IMU_IR_ENTER_ERROR) :
+                0.0f);
+        curve_mode_t classifier_mode = curve_mode_update(&curve_mode, mode_enabled,
+                                                         imu_ready, mode_error,
+                                                         gyro_z_dps);
+        active_mode = remote_effective_curve_mode(&remote, classifier_mode);
+
+        /* While confirming a single half-black arm on a valid line, keep carving
+         * smoothly so ~60-degree bends do not pause straight before turning. */
+        bool single_arm_curve = (junction.state == JUNCTION_CROSSING) &&
+            ((junction.left_samples == 0U) || (junction.right_samples == 0U)) &&
+            line_valid;
+
+        bool pending_edge_recovery =
+            (junction.state == JUNCTION_FOLLOW) &&
+            (junction.lost_samples > 0U) &&
+            (junction.lost_samples < JUNCTION_LOST_SAMPLES) &&
+            (junction.last_side != JUNCTION_SIDE_NONE) &&
+            ((uint32_t)(now - junction.last_side_ms) <= JUNCTION_SIDE_MEMORY_MS);
+
+        if (((junction.state == JUNCTION_CROSSING) && !single_arm_curve) ||
+            (junction.state == JUNCTION_TURN_LEFT) ||
+            (junction.state == JUNCTION_TURN_RIGHT)) {
+          if (junction.state == JUNCTION_CROSSING) {
+            /* Straight on, keeping the last encoder trim for each wheel. */
+            float desired_left = curve_clamp_float(
+                (CURVE_BASE_DUTY + left_encoder_correction) * remote.speed_scale,
+                0.0f, CURVE_MAX_DUTY);
+            float desired_right = curve_clamp_float(
+                (CURVE_BASE_DUTY + right_encoder_correction) * remote.speed_scale,
+                0.0f, CURVE_MAX_DUTY);
+            left_duty = curve_slew_duty(left_duty, desired_left,
+                                        CURVE_AUTO_SLEW_STEP,
+                                        CURVE_START_KICK_DUTY);
+            right_duty = curve_slew_duty(right_duty, desired_right,
+                                         CURVE_AUTO_SLEW_STEP,
+                                         CURVE_START_KICK_DUTY);
+            set_motor_duty(left_duty, right_duty);
+          } else {
+            bool turning_left = junction.state == JUNCTION_TURN_LEFT;
+            bool corner = junction.turn_min_counts > 0U;
+            float outside = (corner ? TURN_DUTY : RECOVERY_OUTSIDE_DUTY) *
+                            remote.speed_scale;
+            float inside = (corner ? -TURN_REVERSE_DUTY : RECOVERY_INSIDE_DUTY) *
+                           remote.speed_scale;
+            float desired_left = turning_left ? inside : outside;
+            float desired_right = turning_left ? outside : inside;
+            if (corner) {
+              left_duty = curve_slew_duty(left_duty, desired_left,
+                                          CURVE_CORNER_SLEW_STEP,
+                                          CURVE_CORNER_KICK_DUTY);
+              right_duty = curve_slew_duty(right_duty, desired_right,
+                                           CURVE_CORNER_SLEW_STEP,
+                                           CURVE_CORNER_KICK_DUTY);
+            } else {
+              left_duty = curve_slew_duty(left_duty, desired_left,
+                                          CURVE_AUTO_SLEW_STEP,
+                                          CURVE_START_KICK_DUTY);
+              right_duty = curve_slew_duty(right_duty, desired_right,
+                                           CURVE_AUTO_SLEW_STEP,
+                                           CURVE_START_KICK_DUTY);
+            }
+            set_motor_duty(left_duty, right_duty);
+          }
+          last_drive_ms = now;
+
+          /* Line PID and speed sampling hand off cleanly after corner/recovery. */
+          line_error = 0.0f;
+          float avg_duty = (left_duty + right_duty) * 0.5f;
+          if (corner_pivot || (avg_duty < CURVE_FOLLOW_MIN_WHEEL_DUTY)) {
+            curve_pid_reset(&line_pid);
+          } else {
+            curve_pid_seed_base(&line_pid, avg_duty);
+          }
+          previous_left_count = left_encoder_count;
+          previous_right_count = right_encoder_count;
+          last_encoder_ms = now;
+        } else if (!line_valid && (junction.state == JUNCTION_FOLLOW) &&
+                   (pending_edge_recovery ||
+                    (any_black(sensors) &&
+                     ((uint32_t)(now - last_drive_ms) < MIXED_PATTERN_HOLD_MS)))) {
+          /* Part of a bar seen at an angle or 1-sample white edge slip:
+           * keep the last drive for a moment instead of braking to zero. */
+          line_pid.previous_error_valid = false;
+        } else if (!line_valid || (junction.state == JUNCTION_STOPPED)) {
+          /* Lost or ambiguous line: stop instead of driving blindly. */
+          line_error = 0.0f;
+          left_duty = 0.0f;
+          right_duty = 0.0f;
+          curve_encoder_trim_reset(&left_enc, &left_encoder_correction);
+          curve_encoder_trim_reset(&right_enc, &right_encoder_correction);
+          curve_pid_reset(&line_pid);
+          set_motor_duty(0.0f, 0.0f);
+        } else {
+          last_drive_ms = now;
+          curve_output_t curve = curve_pid_step(
+              &line_pid, line_position, (float)CONTROL_PERIOD_MS / 1000.0f,
+              active_mode, curve_mode.gz_filtered);
+          line_error = curve.error;
+
+          float left_target = curve.left_target;
+          float right_target = curve.right_target;
+
+          if (!curve_encoder_trim_allowed(active_mode, line_error)) {
+            curve_encoder_trim_reset(&left_enc, &left_encoder_correction);
+            curve_encoder_trim_reset(&right_enc, &right_encoder_correction);
+          }
+
+          uint32_t encoder_elapsed_ms = now - last_encoder_ms;
+          if (encoder_elapsed_ms >= ENCODER_SAMPLE_PERIOD_MS) {
+            uint32_t current_left_count = left_encoder_count;
+            uint32_t current_right_count = right_encoder_count;
+            uint32_t left_delta = current_left_count - previous_left_count;
+            uint32_t right_delta = current_right_count - previous_right_count;
+
+            previous_left_count = current_left_count;
+            previous_right_count = current_right_count;
+            last_encoder_ms = now;
+
+            left_feedback = ((float)left_delta * 60000.0f) /
+                            (LEFT_ENCODER_COUNTS_PER_REV *
+                             (float)encoder_elapsed_ms);
+            right_feedback = ((float)right_delta * 60000.0f) /
+                             (RIGHT_ENCODER_COUNTS_PER_REV *
+                              (float)encoder_elapsed_ms);
+
+            /* Encoder targets follow IR-adjusted wheel duties in Normal straight mode. */
+            curve_encoder_trim_update(
+                &left_enc, &left_encoder_correction, active_mode, line_error,
+                left_target, CURVE_BASE_DUTY, ENCODER_TARGET_RPM, left_feedback,
+                sample_dt_seconds(now, &left_pid_ms),
+                ENCODER_PID_KP, ENCODER_PID_KI, ENCODER_PID_KD,
+                ENCODER_PID_LIMIT);
+            curve_encoder_trim_update(
+                &right_enc, &right_encoder_correction, active_mode, line_error,
+                right_target, CURVE_BASE_DUTY, ENCODER_TARGET_RPM, right_feedback,
+                sample_dt_seconds(now, &right_pid_ms),
+                ENCODER_PID_KP, ENCODER_PID_KI, ENCODER_PID_KD,
+                ENCODER_PID_LIMIT);
+          }
+
+          float desired_left = curve_clamp_float(
+              (left_target + left_encoder_correction) * remote.speed_scale,
+              0.0f, CURVE_MAX_DUTY);
+          float desired_right = curve_clamp_float(
+              (right_target + right_encoder_correction) * remote.speed_scale,
+              0.0f, CURVE_MAX_DUTY);
+          float follow_slew = curve_follow_slew_step(line_error);
+          float left_step = ((left_duty * desired_left) < 0.0f) ?
+                            CURVE_CORNER_SLEW_STEP : follow_slew;
+          float right_step = ((right_duty * desired_right) < 0.0f) ?
+                             CURVE_CORNER_SLEW_STEP : follow_slew;
+          left_duty = curve_slew_duty(left_duty, desired_left,
+                                      left_step, CURVE_START_KICK_DUTY);
+          right_duty = curve_slew_duty(right_duty, desired_right,
+                                       right_step, CURVE_START_KICK_DUTY);
+          set_motor_duty(left_duty, right_duty);
         }
       }
 
-      /* Not reported above: stopped, or handling a junction. */
-      if ((!line_valid || (junction.state != JUNCTION_FOLLOW)) &&
-          (uint32_t)(now - last_telemetry_ms) >= TELEMETRY_PERIOD_MS) {
+      if ((uint32_t)(now - last_telemetry_ms) >= TELEMETRY_PERIOD_MS) {
         last_telemetry_ms = now;
         telemetry_task(sensors, junction.state, line_valid, active_mode,
                        line_position, line_error,
                        left_feedback, right_feedback, left_duty, right_duty,
                        left_encoder_count, right_encoder_count,
-                       imu_ready, gyro_z_dps, angular_accel_z_dps2);
+                       imu_ready, gyro_z_dps, curve_mode.gz_filtered,
+                       angular_accel_z_dps2, &remote);
       }
     }
 
@@ -800,19 +949,19 @@ static void set_wheel_direction(GPIO_TypeDef *forward_port, uint16_t forward_pin
 static HAL_StatusTypeDef mpu6050_write(uint8_t reg, uint8_t value)
 {
   return HAL_I2C_Mem_Write(&hi2c1, MPU6050_ADDR, reg,
-                           I2C_MEMADD_SIZE_8BIT, &value, 1U, 100U);
+                           I2C_MEMADD_SIZE_8BIT, &value, 1U, 10U);
 }
 
 static HAL_StatusTypeDef mpu6050_read(uint8_t reg, uint8_t *data, uint16_t length)
 {
   return HAL_I2C_Mem_Read(&hi2c1, MPU6050_ADDR, reg,
-                          I2C_MEMADD_SIZE_8BIT, data, length, 100U);
+                          I2C_MEMADD_SIZE_8BIT, data, length, 10U);
 }
 
-static bool mpu6050_init(void)
+static bool mpu6050_init_mode(bool wait_wake)
 {
   uint8_t who_am_i = 0U;
-  if (HAL_I2C_IsDeviceReady(&hi2c1, MPU6050_ADDR, 2U, 100U) != HAL_OK)
+  if (HAL_I2C_IsDeviceReady(&hi2c1, MPU6050_ADDR, 2U, 10U) != HAL_OK)
     return false;
   if (mpu6050_read(MPU6050_REG_WHO_AM_I, &who_am_i, 1U) != HAL_OK)
     return false;
@@ -820,7 +969,9 @@ static bool mpu6050_init(void)
     return false;
   if (mpu6050_write(MPU6050_REG_PWR_MGMT_1, 0x00U) != HAL_OK)
     return false;
-  HAL_Delay(100U);
+  if (wait_wake) {
+    HAL_Delay(100U);
+  }
   if (mpu6050_write(MPU6050_REG_SMPLRT_DIV, 0x09U) != HAL_OK)
     return false;
   if (mpu6050_write(MPU6050_REG_CONFIG, 0x03U) != HAL_OK)
@@ -828,6 +979,11 @@ static bool mpu6050_init(void)
   if (mpu6050_write(MPU6050_REG_GYRO_CONFIG, 0x00U) != HAL_OK)
     return false;
   return true;
+}
+
+static bool mpu6050_init(void)
+{
+  return mpu6050_init_mode(true);
 }
 
 static bool mpu6050_calibrate(float *gyro_z_bias)
@@ -878,22 +1034,34 @@ static void telemetry_task(const uint8_t sensors[8], junction_state_t junction,
                            float right_feedback, float left_duty,
                            float right_duty, uint32_t left_count,
                            uint32_t right_count, bool imu_ready,
-                           float gyro_z_dps, float angular_accel_z_dps2)
+                           float gyro_z_dps, float gz_filtered,
+                           float angular_accel_z_dps2,
+                           const remote_control_state_t *remote)
 {
   /* F=follow, C=crossing, L/R=turning, S=stopped; N=normal, M=smooth. */
   static const char state_letters[] = "FCLRS";
+  static const char drive_letters[] = "AMX";
+  static const char prof_letters[] = "ANS";
   char mode_letter = (mode == CURVE_MODE_SMOOTH) ? 'M' : 'N';
+  unsigned drive_idx = (remote != NULL) ? (unsigned)remote->drive_mode : 0U;
+  unsigned prof_idx = (remote != NULL) ? (unsigned)remote->profile_override : 0U;
+  char drive_char = (drive_idx < 3U) ? drive_letters[drive_idx] : 'A';
+  char prof_char = (prof_idx < 3U) ? prof_letters[prof_idx] : 'A';
+  unsigned cap_pct = (remote != NULL) ?
+                     (unsigned)(remote->speed_scale * 100.0f + 0.5f) : 100U;
 
   debug_uart_printf(
       "S:%u%u%u%u%u%u%u%u %c%c%c p%.1f e%.1f L%.0f R%.0f | "
-      "EA%.0f EB%.0f CL%lu CR%lu Gz%.1f Az%.1f\r\n",
+      "EA%.0f EB%.0f CL%lu CR%lu Gz%.1f Gf%.1f Az%.1f R%c%c%u\r\n",
       sensors[0], sensors[1], sensors[2], sensors[3], sensors[4], sensors[5],
       sensors[6], sensors[7], state_letters[junction],
       line_valid ? 'V' : 'X', mode_letter, position, error,
       left_duty, right_duty, left_feedback, right_feedback,
       (unsigned long)left_count, (unsigned long)right_count,
       imu_ready ? gyro_z_dps : 0.0f,
-      imu_ready ? angular_accel_z_dps2 : 0.0f);
+      imu_ready ? gz_filtered : 0.0f,
+      imu_ready ? angular_accel_z_dps2 : 0.0f,
+      drive_char, prof_char, cap_pct);
 }
 
 /* USER CODE END 4 */

@@ -23,7 +23,7 @@
 
 /* Samples (10 ms each) with only one half black before turning. Long enough to
  * tell a corner or ~60-degree bend from a full crossing reached at an angle. */
-#define JUNCTION_HALF_SAMPLES         5U
+#define JUNCTION_HALF_SAMPLES         6U
 
 /* Encoder counts to drive past a full black bar before deciding that there is
  * no line ahead (T-junction). */

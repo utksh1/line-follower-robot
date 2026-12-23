@@ -49,6 +49,47 @@ float curve_clamp_float(float value, float minimum, float maximum)
   return value;
 }
 
+float curve_slew_duty(float current, float target, float max_step,
+                      float kick_floor)
+{
+  if (max_step <= 0.0f) {
+    return target;
+  }
+  if (abs_float(target) < 1.0f) {
+    if (abs_float(current) <= kick_floor) {
+      return 0.0f;
+    }
+    float delta = -current;
+    return (delta > max_step) ? (current + max_step) :
+           ((delta < -max_step) ? (current - max_step) : 0.0f);
+  }
+  if ((current * target < 0.0f) && (abs_float(current) <= kick_floor)) {
+    return 0.0f;
+  }
+  if (abs_float(current) < 1.0f) {
+    float start = (abs_float(target) < kick_floor) ?
+                  abs_float(target) : kick_floor;
+    return (target > 0.0f) ? start : -start;
+  }
+  float delta = target - current;
+  if (delta > max_step) {
+    return current + max_step;
+  }
+  if (delta < -max_step) {
+    return current - max_step;
+  }
+  return target;
+}
+
+float curve_follow_slew_step(float line_error)
+{
+  float ratio = curve_clamp_float(
+      (abs_float(line_error) - 1.0f) / (CURVE_CENTER_POSITION - 1.0f),
+      0.0f, 1.0f);
+  return CURVE_AUTO_SLEW_STEP +
+         (ratio * (CURVE_EDGE_SLEW_STEP - CURVE_AUTO_SLEW_STEP));
+}
+
 bool curve_line_position(const uint8_t sensors[8], float *position)
 {
   uint8_t count = 0U;
@@ -74,36 +115,81 @@ void curve_mode_reset(curve_mode_state_t *state)
   state->mode = CURVE_MODE_NORMAL;
   state->gz_filtered = 0.0f;
   state->enter_samples = 0U;
+  state->ir_enter_samples = 0U;
+  state->high_enter_samples = 0U;
   state->exit_samples = 0U;
 }
 
 curve_mode_t curve_mode_update(curve_mode_state_t *state, bool enabled,
-                               float line_error, float gyro_z_dps)
+                               bool imu_valid, float line_error,
+                               float gyro_z_dps)
 {
   if (!enabled) {
     curve_mode_reset(state);
     return CURVE_MODE_NORMAL;
   }
 
+  float abs_err = abs_float(line_error);
+
+  if (!imu_valid) {
+    state->gz_filtered = 0.0f;
+    state->enter_samples = 0U;
+    state->high_enter_samples = 0U;
+
+    if (state->mode == CURVE_MODE_NORMAL) {
+      state->ir_enter_samples = (abs_err >= CURVE_IMU_IR_ENTER_ERROR) ?
+          (uint8_t)(state->ir_enter_samples + 1U) : 0U;
+      state->exit_samples = 0U;
+      if (state->ir_enter_samples >= CURVE_IMU_IR_FALLBACK_SAMPLES) {
+        state->mode = CURVE_MODE_SMOOTH;
+        state->ir_enter_samples = 0U;
+      }
+    } else {
+      state->exit_samples = (abs_err <= CURVE_IMU_IR_EXIT_ERROR) ?
+          (uint8_t)(state->exit_samples + 1U) : 0U;
+      state->ir_enter_samples = 0U;
+      if (state->exit_samples >= CURVE_IMU_EXIT_SAMPLES) {
+        state->mode = CURVE_MODE_NORMAL;
+        state->exit_samples = 0U;
+      }
+    }
+    return state->mode;
+  }
+
   state->gz_filtered += CURVE_IMU_EMA_ALPHA * (gyro_z_dps - state->gz_filtered);
   float abs_gz = abs_float(state->gz_filtered);
+  bool dir_agree = (line_error * state->gz_filtered) <= 0.0f;
 
-  if (abs_float(line_error) >= CURVE_IMU_IR_ENTER_ERROR) {
-    state->mode = CURVE_MODE_SMOOTH;
-    state->enter_samples = 0U;
+  if (state->mode == CURVE_MODE_NORMAL) {
+    bool both_bend = (abs_gz >= CURVE_IMU_ENTER_DPS) &&
+                     (abs_err >= CURVE_IMU_IR_CONFIRM_ERROR) && dir_agree;
+    bool abrupt_bend = (abs_err >= CURVE_IMU_IR_ENTER_ERROR) &&
+                       (abs_gz >= CURVE_IMU_IR_MIN_GZ) && dir_agree;
+    bool high_yaw = (abs_gz >= CURVE_IMU_HIGH_ENTER_DPS);
+
+    state->enter_samples = both_bend ? (uint8_t)(state->enter_samples + 1U) : 0U;
+    state->ir_enter_samples =
+        abrupt_bend ? (uint8_t)(state->ir_enter_samples + 1U) : 0U;
+    state->high_enter_samples =
+        high_yaw ? (uint8_t)(state->high_enter_samples + 1U) : 0U;
     state->exit_samples = 0U;
-  } else if (state->mode == CURVE_MODE_NORMAL) {
-    state->enter_samples = (abs_gz >= CURVE_IMU_ENTER_DPS) ?
-        (uint8_t)(state->enter_samples + 1U) : 0U;
-    state->exit_samples = 0U;
-    if (state->enter_samples >= CURVE_IMU_ENTER_SAMPLES) {
+
+    if ((state->enter_samples >= CURVE_IMU_ENTER_SAMPLES) ||
+        (state->ir_enter_samples >= CURVE_IMU_IR_ENTER_SAMPLES) ||
+        (state->high_enter_samples >= CURVE_IMU_HIGH_ENTER_SAMPLES)) {
       state->mode = CURVE_MODE_SMOOTH;
       state->enter_samples = 0U;
+      state->ir_enter_samples = 0U;
+      state->high_enter_samples = 0U;
     }
   } else {
-    state->exit_samples = (abs_gz <= CURVE_IMU_EXIT_DPS) ?
-        (uint8_t)(state->exit_samples + 1U) : 0U;
+    bool straight_quiet = (abs_gz <= CURVE_IMU_EXIT_DPS) &&
+                          (abs_err <= CURVE_IMU_IR_EXIT_ERROR);
+    state->exit_samples =
+        straight_quiet ? (uint8_t)(state->exit_samples + 1U) : 0U;
     state->enter_samples = 0U;
+    state->ir_enter_samples = 0U;
+    state->high_enter_samples = 0U;
     if (state->exit_samples >= CURVE_IMU_EXIT_SAMPLES) {
       state->mode = CURVE_MODE_NORMAL;
       state->exit_samples = 0U;
@@ -118,7 +204,17 @@ void curve_pid_reset(curve_pid_state_t *state)
   state->integral = 0.0f;
   state->previous_error = 0.0f;
   state->derivative_filtered = 0.0f;
+  state->base_duty_filtered = 0.0f;
   state->previous_error_valid = false;
+  state->base_duty_valid = false;
+}
+
+void curve_pid_seed_base(curve_pid_state_t *state, float base_duty)
+{
+  curve_pid_reset(state);
+  state->base_duty_filtered = curve_clamp_float(
+      base_duty, CURVE_FOLLOW_MIN_WHEEL_DUTY, CURVE_MAX_DUTY);
+  state->base_duty_valid = true;
 }
 
 curve_output_t curve_pid_step(curve_pid_state_t *state, float line_position,
@@ -148,13 +244,19 @@ curve_output_t curve_pid_step(curve_pid_state_t *state, float line_position,
 
   float gyro_bias = 0.0f;
   if (mode == CURVE_MODE_SMOOTH) {
-    float raw_bias = -CURVE_IMU_FF_GAIN * gz_filtered;
-    bool opposing = ((error * raw_bias) < 0.0f) &&
-                    (abs_error > CURVE_IMU_FF_OPPOSE_ERROR);
-    if (!opposing) {
-      gyro_bias = curve_clamp_float(raw_bias, -CURVE_IMU_FF_LIMIT,
-                                    CURVE_IMU_FF_LIMIT);
+    float raw_bias = curve_clamp_float(-CURVE_IMU_FF_GAIN * gz_filtered,
+                                       -CURVE_IMU_FF_LIMIT,
+                                       CURVE_IMU_FF_LIMIT);
+    float bias_scale = 1.0f;
+    if ((error * raw_bias) < 0.0f) {
+      if (abs_error >= CURVE_IMU_FF_OPPOSE_END) {
+        bias_scale = 0.0f;
+      } else if (abs_error > CURVE_IMU_FF_OPPOSE_START) {
+        bias_scale = (CURVE_IMU_FF_OPPOSE_END - abs_error) /
+                     (CURVE_IMU_FF_OPPOSE_END - CURVE_IMU_FF_OPPOSE_START);
+      }
     }
+    gyro_bias = raw_bias * bias_scale;
   }
 
   float steering = curve_clamp_float(pid_steering + gyro_bias,
@@ -162,7 +264,18 @@ curve_output_t curve_pid_step(curve_pid_state_t *state, float line_position,
                                      p->correction_limit);
   float edge_ratio = curve_clamp_float(abs_error / CURVE_CENTER_POSITION,
                                        0.0f, 1.0f);
-  float base_duty = p->base_duty - (p->speed_drop * edge_ratio);
+  float raw_base_duty = p->base_duty - (p->speed_drop * edge_ratio);
+
+  if (!state->base_duty_valid) {
+    state->base_duty_filtered = raw_base_duty;
+    state->base_duty_valid = true;
+  } else {
+    float alpha = (raw_base_duty < state->base_duty_filtered) ?
+                  CURVE_BASE_DECEL_ALPHA : CURVE_BASE_BLEND_ALPHA;
+    state->base_duty_filtered +=
+        alpha * (raw_base_duty - state->base_duty_filtered);
+  }
+  float base_duty = state->base_duty_filtered;
 
   state->previous_error = error;
   state->previous_error_valid = true;
@@ -171,8 +284,12 @@ curve_output_t curve_pid_step(curve_pid_state_t *state, float line_position,
     .error = error,
     .base_duty = base_duty,
     .steering = steering,
-    .left_target = curve_clamp_float(base_duty + steering, 0.0f, CURVE_MAX_DUTY),
-    .right_target = curve_clamp_float(base_duty - steering, 0.0f, CURVE_MAX_DUTY)
+    .left_target = curve_clamp_float(base_duty + steering,
+                                     CURVE_FOLLOW_MIN_WHEEL_DUTY,
+                                     CURVE_MAX_DUTY),
+    .right_target = curve_clamp_float(base_duty - steering,
+                                      CURVE_FOLLOW_MIN_WHEEL_DUTY,
+                                      CURVE_MAX_DUTY)
   };
 }
 
